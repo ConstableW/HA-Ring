@@ -22,6 +22,7 @@ PATCHED_FILES = ADDED_FILES | {
     "button.py", "camera.py", "entity.py", "light.py", "siren.py", "switch.py",
     "event.py", "manifest.json", "number.py", "sensor.py", "strings.json",
 }
+BRAND_ICON = "brand/icon.png"
 GENERATED_FILES = {"translations/en.json"}
 
 
@@ -45,6 +46,13 @@ def verify(component: Path, upstream: Path | None = None) -> None:
         elif name.endswith(".json"):
             json.loads(content)
 
+    icon = files.get(BRAND_ICON, b"")
+    if (
+        not icon.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        or icon[16:24] != (256).to_bytes(4, "big") * 2
+        or icon[25:26] != b"\x06"  # RGBA
+    ):
+        raise ValueError("Expected a 256x256 RGBA PNG at brand/icon.png")
     manifest = json.loads(files["manifest.json"])
     if manifest["domain"] != "ring" or not manifest.get("version"):
         raise ValueError("Custom component requires domain ring and a version")
@@ -70,15 +78,20 @@ def verify(component: Path, upstream: Path | None = None) -> None:
         changed = {name for name in base if files.get(name) != base[name]}
         added = files.keys() - base.keys()
         if changed != PATCHED_FILES - ADDED_FILES or added != (
-            ADDED_FILES | GENERATED_FILES
+            ADDED_FILES | GENERATED_FILES | {BRAND_ICON}
         ):
             raise ValueError(
                 f"Unexpected upstream diff: changed={changed}, added={added}"
             )
         original_manifest = json.loads(base["manifest.json"])
+        original_manifest.update(
+            codeowners=["@ConstableW"],
+            documentation="https://github.com/ConstableW/HA-Ring",
+            issue_tracker="https://github.com/ConstableW/HA-Ring/issues",
+        )
         original_manifest["requirements"] = ["ring-doorbell==0.10.0"]
         if {k: v for k, v in manifest.items() if k != "version"} != original_manifest:
-            raise ValueError("Manifest changed beyond the custom component version")
+            raise ValueError("Unexpected fork manifest metadata or upstream changes")
         original = ast.parse(base["const.py"])
         old = next(node.value.elts for node in original.body
                    if isinstance(node, ast.Assign) and node.targets[0].id == "PLATFORMS")

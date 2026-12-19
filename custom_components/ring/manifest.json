@@ -5,7 +5,7 @@
     "security_safety.doorbells_intercoms",
     "security_safety.cameras"
   ],
-  "codeowners": ["@sdb9696"],
+  "codeowners": ["@ConstableW"],
   "config_flow": true,
   "connectivity": ["cloud"],
   "dependencies": ["ffmpeg"],
@@ -31,9 +31,10 @@
       "macaddress": "341513*"
     }
   ],
-  "documentation": "https://www.home-assistant.io/integrations/ring",
+  "documentation": "https://github.com/ConstableW/HA-Ring",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/ConstableW/HA-Ring/issues",
   "loggers": ["ring_doorbell"],
   "quality_scale": "bronze",
   "requirements": ["ring-doorbell==0.10.0"],

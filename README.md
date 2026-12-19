@@ -5,6 +5,21 @@ Die Custom Component **`ring`** in Version **`2026.12.2.7`** basiert auf Home As
 Beim nächsten Setup löst Ring die Verweise auf eigene künstliche Gruppen und entfernt diese, sofern keine fremden Verweise, Entitäten oder echten HA-Untergeräte betroffen sind. Bestehende Verbindungen zu echten Hubs bleiben erhalten. Pro vorhandener Geräteklasse legt Ring automatisch einen HA-Untereintrag an. Die Zeilen mit Geräten sind im HA-Frontend aufklappbar. Kamerabewegung, Klingeln und Rücksetzregler bleiben bei der Kamera. Geräte mit echten HA-Untergeräten behalten ihre bisherige Zuordnung, auch wenn sie dadurch außerhalb eines Klassenabschnitts bleiben. HA bietet Umbenennen und Löschen weiterhin an. Löschen kann zugehörige Geräte und Entitäten entfernen.
 
 
+## Installation über HACS
+
+Voraussetzungen sind HACS und Home Assistant ab **2026.12.2**. Diese Mindestversion entspricht der in `upstream.lock.json` festgelegten Core-Basis. Ältere Versionen wurden nicht geprüft.
+
+1. In HACS oben rechts **⋮ → Benutzerdefinierte Repositories** öffnen.
+2. `https://github.com/ConstableW/HA-Ring` eintragen, als Typ **Integration** wählen und auf **Hinzufügen** klicken.
+3. In HACS **HA-Ring** öffnen und **Herunterladen** wählen. Ohne GitHub-Releases verwendet HACS den Standardbranch `main`. Falls eine Auswahl erscheint, `main` wählen.
+4. Home Assistant vollständig neu starten. Unter **Einstellungen → Geräte & Dienste** den bestehenden Ring-Eintrag weiterverwenden. Nur bei einer Ersteinrichtung **Integration hinzufügen → Ring** wählen.
+
+Der Fork in `custom_components/ring/` ersetzt beim Laden die gesamte Core-Integration mit der Domain `ring`. Den bestehenden Eintrag nicht löschen oder neu einrichten. Eine manuell installierte Kopie im selben Ordner kann beim Download überschrieben werden.
+
+**Updates** folgen ohne Releases den Commits auf `main`. Die Versionsnummer im Manifest kann dabei gleich bleiben. Das angebotene Update in HACS herunterladen und Home Assistant neu starten.
+
+**Zurück zu Core** – In HACS den Download von HA-Ring entfernen und Home Assistant neu starten. Bei manueller Installation den Ordner `ring` vor dem Neustart ganz aus `custom_components/` verschieben. Der Ring-Konfigurationseintrag bleibt bestehen. Funktionen des Forks wie Alarm-Panel und Rücksetzregler entfallen. Automationen mit diesen Entitäten prüfen.
+
 ## Gerätenamen und Rücksetzzeit
 
 Unter **Ring → Konfigurieren** erscheint für jede vorhandene Geräteklasse ein optionales Präfix. Das Feld ist anfangs leer. Trennzeichen und Leerzeichen selbst mit eingeben. Aus `kontakt_` und `Küche` wird `kontakt_Küche`. Zum Entfernen das Feld leeren und speichern. Beim erneuten Einrichten nach einer Optionsänderung verwendet Ring immer den ursprünglichen Ring-Namen. Ein in HA selbst vergebener Gerätename hat weiterhin Vorrang.
@@ -94,12 +109,6 @@ Die Übernahme neuer Upstream-Stände bleibt eine bewusste Änderung. Bei Konfli
 `.github/workflows/upstream-ring.yml` ist für ein später separat freizugebendes **eigenes Ring-Fork-Repository** vorbereitet. Dort laufen montags um **07:23 UTC** sowie bei manuellem Dispatch die Prüfung des gelieferten Stands, die Pin-Reproduktion und ein Update gegen `latest` beziehungsweise den gewählten Ref. Der Workflow ist im Projektunterordner allein noch nicht aktiv; dafür müsste der Owner später die Veröffentlichung auf dem Default-Branch und GitHub Actions freigeben.
 
 Der Workflow verwendet nur `contents: read`, erzeugt keine Commits, Pushes, Issues oder PRs und persistiert keine Git-Zugangsdaten. Fehler erscheinen als fehlgeschlagener Workflow; Reports, Konfliktausgabe, Diff und verfügbarer Kandidat werden auch dann für 30 Tage als Artifact aufbewahrt. Alle verwendeten Actions sind auf Commit-SHAs gepinnt.
-
-## Installation und Rücksetzung
-
-Diese Schritte sind nur die Beschreibung für einen späteren separaten Installationsauftrag. Als Custom Component würde `custom_components/ring/` in das gleichnamige Verzeichnis der HA-Konfiguration kopiert und HA neu gestartet. Durch die identische Domain ersetzt der Ordner die komplette eingebaute Ring-Integration. Die bestehende Ring-Konfiguration und Registry sollen dabei erhalten bleiben; keine Integration löschen oder neu einrichten.
-
-Zur Rücksetzung den Custom-Ordner **aus `custom_components/` heraus** verschieben beziehungsweise aus einer vorherigen Sicherung zurücksetzen und HA neu starten. Bloßes Umbenennen innerhalb von `custom_components/` ist kein verlässliches Abschalten der Domain. Ohne den Custom-Ordner lädt HA wieder seine eingebaute Ring-Integration; deren Event- und übrige Funktionen bleiben verfügbar, die restaurierten Binary-Sensoren werden dann erneut nicht bereitgestellt. Registry, Zugangsdaten und HA-Core werden dafür nicht bearbeitet. Es wurde hier keiner dieser Schritte ausgeführt.
 
 ## Nachgewiesene Prüfungen und Grenzen
 

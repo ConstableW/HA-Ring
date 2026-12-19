@@ -14,7 +14,7 @@ import tempfile
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from check import COMPONENT, ROOT, files_in, verify
+from check import BRAND_ICON, COMPONENT, ROOT, files_in, verify
 
 API = "https://api.github.com/repos/home-assistant/core"
 RAW = "https://raw.githubusercontent.com/home-assistant/core"
@@ -181,6 +181,9 @@ def build(args, report: dict) -> None:
     report["translation_sources"] = translation_hashes
     if commit == lock["commit"] and translation_hashes != lock["translation_sources"]:
         raise ValueError("Pinned translation sources differ from upstream.lock.json")
+    # The local binary icon is independent of the upstream text patch.
+    (component / BRAND_ICON).parent.mkdir(exist_ok=True)
+    (component / BRAND_ICON).write_bytes((COMPONENT / BRAND_ICON).read_bytes())
     verify(component, base)
 
     current_files = files_in(COMPONENT)
@@ -195,6 +198,7 @@ def build(args, report: dict) -> None:
             )
         )
         for name in sorted(current_files.keys() | candidate_files.keys())
+        if name != BRAND_ICON
     )
     (output / "candidate.diff").write_text(diff, encoding="utf-8", newline="\n")
     if commit == lock["commit"] and current_files != candidate_files:

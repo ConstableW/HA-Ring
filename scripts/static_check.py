@@ -19,7 +19,7 @@ import tempfile
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from check import ADDED_FILES, COMPONENT, GENERATED_FILES, PATCHED_FILES, ROOT, files_in, verify  # noqa: E402
+from check import ADDED_FILES, BRAND_ICON, COMPONENT, GENERATED_FILES, PATCHED_FILES, ROOT, files_in, verify  # noqa: E402
 
 PATCH = ROOT / "patches/restore-binary-sensors.patch"
 DELIVERED = {
@@ -28,6 +28,7 @@ DELIVERED = {
     ".github/workflows/upstream-ring.yml",
     "LICENSE.md",
     "README.md",
+    "hacs.json",
     "tests/test_alarm.py",
     "patches/restore-binary-sensors.patch",
     "scripts/check.py",
@@ -105,7 +106,7 @@ def main() -> int:
     }
     component_expected = {
         f"custom_components/ring/{name}"
-        for name in set(lock["files"]) | ADDED_FILES | GENERATED_FILES
+        for name in set(lock["files"]) | ADDED_FILES | GENERATED_FILES | {BRAND_ICON}
     }
     unexpected = sorted(actual - DELIVERED - component_expected)
     missing = sorted((DELIVERED | component_expected) - actual)
@@ -115,6 +116,11 @@ def main() -> int:
         errors.append(f"Unexpected files in fork: {unexpected}")
     if missing:
         errors.append(f"Missing fork files: {missing}")
+
+    if "hacs.json" in actual:
+        hacs = json.loads((ROOT / "hacs.json").read_bytes())
+        if hacs != {"name": "HA-Ring", "homeassistant": lock["tag"]}:
+            errors.append("Unexpected HACS metadata or minimum HA version")
 
     # 2. Unpatched files are byte-identical to the pinned upstream.
     fork = files_in(COMPONENT)
