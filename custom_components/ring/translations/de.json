@@ -1,0 +1,36 @@
+{
+  "config_subentries": {
+    "device_class": {
+      "entry_type": "Geräteklasse"
+    }
+  },
+  "entity": {
+    "number": {
+      "binary_sensor_reset_seconds": {
+        "name": "Rücksetzzeit für Bewegung und Klingeln"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Ring-Optionen",
+        "data": {
+          "domains": "Aktive Entitätsdomains",
+          "binary_sensor_reset_seconds": "Rücksetzzeit der Binärsensoren (Sekunden)",
+          "prefix_camera": "Kameras – Präfix",
+          "prefix_chime": "Chimes – Präfix",
+          "prefix_intercom": "Gegensprechanlagen – Präfix",
+          "prefix_contact": "Kontaktsensoren – Präfix",
+          "prefix_motion": "Bewegungsmelder – Präfix",
+          "prefix_water": "Wassermelder – Präfix",
+          "prefix_smoke": "Rauchmelder – Präfix",
+          "prefix_keypad": "Keypads – Präfix",
+          "prefix_alarm": "Basisstation / Alarm – Präfix",
+          "prefix_other": "Weitere Geräte – Präfix"
+        },
+        "description": "Gilt für Bewegung und Ding. Jedes neue Ereignis startet den Timer neu. Präfix inklusive Trennzeichen eingeben (z. B. kontakt_). Leer lassen zum Entfernen. Bestehende Entitäts-IDs bleiben unverändert."
+      }
+    }
+  }
+}

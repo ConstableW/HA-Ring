@@ -1,0 +1,42 @@
+{
+  "repository": "home-assistant/core",
+  "tag": "2026.12.2",
+  "commit": "9bb855bb1b7c3ac0427c71e3f6a77af9b6a27dcd",
+  "requires_python": ">=3.14.2",
+  "files": {
+    "__init__.py": "1ac09e264f09f2c6531b9b0bcfe833811daceaa7",
+    "button.py": "0b273a95261385f9dc1c57fe4b6ec5c00217814b",
+    "camera.py": "ba79725759e9be2bc305d7640d378865d5f7f7dd",
+    "config_flow.py": "ab2bccf11418b0c781b58f747df2a2d6729dc46a",
+    "const.py": "ef7e8cb8712a8aec390895a81468449be3dfd56a",
+    "coordinator.py": "524e5227697a36b64b185b25cb19c71c3345cbe6",
+    "diagnostics.py": "e240648fd0cbcb18b1ae165df4a03c513bc17fea",
+    "entity.py": "03c839f2758b2549594eb572892af4fb6bfef57f",
+    "event.py": "a55a32eb52c8eba7e2b14f16dde44c87ac6b6a5c",
+    "icons.json": "e396a2b7e53f7d6cc7dd51865d885ef9086c33ce",
+    "light.py": "4e938d19ab94850e588bd37daaa4bef3d4b14410",
+    "manifest.json": "661d5b2a54af22b3ff96efe5c7370e7097e41d42",
+    "number.py": "c14d700ad8aeea6f0830fed6c5855dd6e0751770",
+    "quality_scale.yaml": "c8ae95387d7fc550e16e5ab58fe45e9a9d038486",
+    "sensor.py": "e9242628a613061b2dd7dc814ef855cae75a9406",
+    "siren.py": "81b7ef816ff80644af9d9321cbd91ca6c0f2f4f0",
+    "strings.json": "786d1e1af43cfa99da59319394906560378e1085",
+    "switch.py": "54abda9d35f295b3b7118d9c638ab67e3e9b82f9"
+  },
+  "translation_sources": {
+    "homeassistant/strings.json": "f555596d4117236856da84300cd7611880d40453",
+    "homeassistant/components/light/strings.json": "c8d6a33807764a5236b43d9321bacd8caf106ab7",
+    "homeassistant/components/event/strings.json": "ee992dda690ce548985ec5fac6e93c1739da21a9",
+    "homeassistant/components/siren/strings.json": "4d78a55f5c9de4c88303f08c738c95ca4315775e"
+  },
+  "history": {
+    "parent": "681d2cd35bca21850fa240de4ec084aeff090116",
+    "removal": "01b8fb7fe9e956873e9f18e3b4ef11e2a7a46997",
+    "pull_request": 187596,
+    "files": {
+      "binary_sensor.py": "185467aab97b8c4bc50fb2362b9c53e93117fd01",
+      "entity.py": "d3f1465477377836220174cd801a2a59fe05cd6f",
+      "manifest.json": "12f8856e0deedfd055e95be5f9d15aa51cbba967"
+    }
+  }
+}

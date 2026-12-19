@@ -1,0 +1,1437 @@
+--- a/custom_components/ring/__init__.py
++++ b/custom_components/ring/__init__.py
+@@ -12,13 +12,16 @@
+ from homeassistant.helpers import device_registry as dr, entity_registry as er
+ from homeassistant.helpers.aiohttp_client import async_get_clientsession
+ 
+-from .const import CONF_LISTEN_CREDENTIALS, DOMAIN, PLATFORMS
++from .alarm_client import AlarmClient, alarm_locations
++from .const import CONF_DOMAINS, CONF_LISTEN_CREDENTIALS, DOMAIN, PLATFORMS
+ from .coordinator import (
+     RingConfigEntry,
+     RingData,
+     RingDataCoordinator,
+     RingListenCoordinator,
+ )
++from .groups import remove_legacy_groups
++from .subentries import migrate_devices
+ 
+ _LOGGER = logging.getLogger(__name__)
+ 
+@@ -29,6 +32,11 @@
+     user_agent will be the display name in the ring.com authorised devices.
+     """
+     return f"{APPLICATION_NAME}/{DOMAIN}-integration"
++
++
++def _reload_options(entry: RingConfigEntry) -> dict[str, Any]:
++    """Per-device timers read their overrides on the next alert."""
++    return {k: v for k, v in entry.options.items() if k != "device_reset_seconds"}
+ 
+ 
+ async def async_setup_entry(hass: HomeAssistant, entry: RingConfigEntry) -> None:
+@@ -67,19 +75,37 @@
+ 
+     await devices_coordinator.async_config_entry_first_refresh()
+ 
++    remove_legacy_groups(hass, entry.entry_id)
++
++    selected = entry.options.get(CONF_DOMAINS, PLATFORMS)
++    platforms = [platform for platform in PLATFORMS if platform in selected]
++    alarms = []
++    if {"alarm_control_panel", "binary_sensor", "sensor"}.intersection(platforms):
++        alarms = [AlarmClient(auth, loc) for loc in alarm_locations(ring.devices_data)]
++
+     entry.runtime_data = RingData(
++        alarms=alarms,
++        platforms=platforms,
++        options=_reload_options(entry),
+         api=ring,
+         devices=ring.devices(),
+         devices_coordinator=devices_coordinator,
+         listen_coordinator=listen_coordinator,
+     )
+ 
+-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
++    migrate_devices(hass, entry)
++
++    if platforms:
++        await hass.config_entries.async_forward_entry_setups(entry, platforms)
++    for client in alarms:
++        entry.async_create_background_task(hass, client.run(), "Ring Alarm")
++    entry.async_on_unload(entry.add_update_listener(async_reload_options))
+ 
+ 
+ async def async_unload_entry(hass: HomeAssistant, entry: RingConfigEntry) -> None:
+     """Unload Ring entry."""
+-    await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
++    if platforms := entry.runtime_data.platforms:
++        await hass.config_entries.async_unload_platforms_or_raise(entry, platforms)
+ 
+ 
+ async def async_remove_config_entry_device(
+@@ -167,3 +193,9 @@
+         _LOGGER.debug(
+             "Migration to version %s.%s complete", entry_version, new_minor_version
+         )
++
++
++async def async_reload_options(hass: HomeAssistant, entry: RingConfigEntry) -> None:
++    """Apply changed options by reloading the Ring entry."""
++    if entry.runtime_data.options != _reload_options(entry):
++        await hass.config_entries.async_reload(entry.entry_id)
+--- /dev/null
++++ b/custom_components/ring/alarm_client.py
+@@ -0,0 +1,224 @@
++"""One Ring Alarm connection per location. Never log transport exceptions."""
++
++import asyncio
++from collections.abc import Callable
++import logging
++import re
++from typing import Any
++from urllib.parse import urlencode
++
++_LOGGER = logging.getLogger(__name__)
++TICKETS = "https://prd-api-us.prd.rings.solutions/api/v1/clap/tickets"
++LIST = "DeviceInfoDocGetList"
++
++
++class AlarmError(Exception):
++    """No confirmed result."""
++
++
++def alarm_locations(devices_data):
++    """Include alarm-only locations, even without any cameras."""
++    return sorted({
++        str(station["location_id"])
++        for station in devices_data.get("base_stations", {}).values()
++        if station.get("location_id")
++    })
++
++
++class AlarmClient:
++    """Only the receive loop reconnects. Commands never queue across sessions."""
++
++    def __init__(self, auth, location: str):
++        self.auth = auth
++        self.location = location
++        self.devices: dict[str, dict[str, Any]] = {}
++        self.sources: dict[str, str] = {}
++        self.listeners: set[Callable] = set()
++        self._assets = set()
++        self._offline = set()
++        self._listed = set()
++        self._socket = None
++        self._seq = 0
++        self._pending = None
++
++    def _notify(self):
++        for listener in tuple(self.listeners):
++            listener()
++
++    def available(self, zid):
++        return self._socket is not None and self.sources.get(zid) in self._listed
++
++    def _invalidate(self, asset=None):
++        if asset is None:
++            self._listed.clear()
++            self._socket = None
++        else:
++            self._listed.discard(asset)
++        if self._pending:
++            zid, _, future = self._pending
++            if not self.available(zid) and not future.done():
++                future.set_result(False)
++        self._notify()
++
++    async def run(self):
++        delay = 1
++        while True:
++            try:
++                await self._connect()
++            except Exception as err:
++                # The exception text can include a URL with the ticket.
++                _LOGGER.debug("Alarm reconnect after %s", type(err).__name__)
++            finally:
++                if self._listed:
++                    delay = 1
++                self._invalidate()
++            await asyncio.sleep(delay)
++            delay = min(delay * 2, 60)
++
++    async def _connect(self):
++        response = await self.auth.async_query(
++            TICKETS,
++            extra_params={
++                "locationID": self.location,
++                "enableExtendedEmergencyCellUsage": "true",
++                "requestedTransport": "ws",
++            },
++        )
++        data = response.json()
++        self._assets = {
++            a["uuid"] for a in data["assets"] if a["kind"].startswith("base_station")
++        }
++        if not self._assets:
++            raise AlarmError
++        host = data["host"]
++        if not re.fullmatch(r"[a-zA-Z0-9.-]+(:[0-9]+)?", host) or not data["ticket"]:
++            raise AlarmError
++        query = urlencode({"authcode": data["ticket"], "ack": "false"})
++        self._offline = {
++            a["uuid"] for a in data["assets"] if a.get("status") == "offline"
++        }
++        self.sources.clear()
++        self.devices.clear()
++        async with self.auth.session.ws_connect(
++            f"wss://{host}/ws?{query}", heartbeat=30
++        ) as socket:
++            self._socket = socket
++            try:
++                for asset in self._assets:
++                    await self._send(asset, LIST)
++                # A healthy heartbeat alone does not guarantee a snapshot.
++                missing = self._assets - self._offline
++                async with asyncio.timeout(30 if missing else None) as deadline:
++                    async for frame in socket:
++                        try:
++                            packet = frame.json()
++                        except (ValueError, TypeError):
++                            continue
++                        await self._receive(packet)
++                        pending = self._assets - self._offline - self._listed
++                        if pending != missing:
++                            missing = pending
++                            now = asyncio.get_running_loop().time()
++                            deadline.reschedule(now + 30 if missing else None)
++            finally:
++                self._socket = None
++
++    async def _send(self, asset, name, **kwargs):
++        self._seq += 1
++        await self._socket.send_json({
++            "channel": "message",
++            "msg": {"msg": name, "dst": asset, "seq": self._seq, **kwargs},
++        })
++
++    async def _receive(self, packet):
++        if not isinstance(packet, dict):
++            return
++        message = packet.get("msg")
++        if not isinstance(message, dict):
++            return
++        kind = message.get("datatype")
++        if kind == "HubDisconnectionEventType":
++            raise AlarmError
++        body = message.get("body")
++        if not isinstance(body, list):
++            return
++        asset = message.get("src")
++        if message.get("msg") == LIST:
++            if asset not in self._assets or asset in self._offline:
++                return
++            for zid, source in list(self.sources.items()):
++                if source == asset:
++                    del self.sources[zid]
++                    del self.devices[zid]
++            self._listed.add(asset)
++            self._apply(asset, body, snapshot=True)
++            if self._pending:
++                zid, _, future = self._pending
++                if not self.available(zid) and not future.done():
++                    future.set_result(False)
++        elif packet.get("channel") == "DataUpdate":
++            if message.get("msg") == "SessionInfo" or kind == "SessionInfoType":
++                for session in body:
++                    source = session.get("assetUuid")
++                    if source not in self._assets:
++                        continue
++                    if session.get("connectionStatus") != "online":
++                        self._offline.add(source)
++                        self._invalidate(source)
++                    elif source in self._offline:
++                        self._offline.remove(source)
++                        await self._send(source, LIST)
++            elif kind == "DeviceInfoDocType":
++                self._apply(asset, body, snapshot=False)
++
++    def _apply(self, asset, body, *, snapshot):
++        for item in body:
++            if not isinstance(item, dict):
++                continue
++            fields = {
++                **((item.get("general") or {}).get("v2") or {}),
++                **((item.get("device") or {}).get("v1") or {}),
++            }
++            zid = fields.get("zid")
++            if not isinstance(zid, str) or not zid:
++                continue
++            if snapshot:
++                self.sources[zid] = asset
++                self.devices[zid] = fields
++                continue
++            if not self.available(zid) or (asset and asset != self.sources[zid]):
++                continue
++            self.devices[zid].update(fields)
++            if self._pending:
++                target, mode, future = self._pending
++                if zid == target and fields.get("mode") == mode and not future.done():
++                    future.set_result(True)
++        self._notify()
++
++    async def set_mode(self, zid, mode, timeout=15):
++        """Called only by the explicit HA panel methods."""
++        if (
++            mode not in ("none", "some", "all")
++            or self._pending
++            or not self.available(zid)
++            or self.devices[zid].get("deviceType") != "security-panel"
++        ):
++            raise AlarmError
++        future = asyncio.get_running_loop().create_future()
++        self._pending = (zid, mode, future)
++        try:
++            async with asyncio.timeout(timeout):
++                await self._send(
++                    self.sources[zid], "DeviceInfoSet", datatype="DeviceInfoSetType",
++                    body=[{"zid": zid, "command": {"v1": [{
++                        "commandType": "security-panel.switch-mode",
++                        "data": {"mode": mode},
++                    }]}}],
++                )
++                if not await future:
++                    raise AlarmError
++        except Exception:
++            raise AlarmError from None
++        finally:
++            self._pending = None
++            future.cancel()
+--- /dev/null
++++ b/custom_components/ring/alarm_control_panel.py
+@@ -0,0 +1,47 @@
++"""Ring security panel. Only explicit service calls send commands."""
++
++from homeassistant.components.alarm_control_panel import (
++    AlarmControlPanelEntity,
++    AlarmControlPanelEntityFeature,
++    AlarmControlPanelState,
++)
++from homeassistant.exceptions import HomeAssistantError
++
++from .alarm_client import AlarmError
++from .alarm_entities import AlarmEntity, discover
++
++PARALLEL_UPDATES = 0
++
++
++async def async_setup_entry(hass, entry, async_add_entities):
++    discover(hass, entry, async_add_entities, "panel", RingPanel)
++
++
++class RingPanel(AlarmEntity, AlarmControlPanelEntity):
++    _attr_code_arm_required = False
++    _attr_supported_features = (
++        AlarmControlPanelEntityFeature.ARM_HOME | AlarmControlPanelEntityFeature.ARM_AWAY
++    )
++
++    @property
++    def alarm_state(self):
++        return {
++            "none": AlarmControlPanelState.DISARMED,
++            "some": AlarmControlPanelState.ARMED_HOME,
++            "all": AlarmControlPanelState.ARMED_AWAY,
++        }.get(self.data.get("mode"))
++
++    async def _change(self, mode):
++        try:
++            await self.client.set_mode(self.zid, mode)
++        except AlarmError:
++            raise HomeAssistantError("Ring alarm mode was not confirmed") from None
++
++    async def async_alarm_disarm(self, code=None):
++        await self._change("none")
++
++    async def async_alarm_arm_home(self, code=None):
++        await self._change("some")
++
++    async def async_alarm_arm_away(self, code=None):
++        await self._change("all")
+--- /dev/null
++++ b/custom_components/ring/alarm_entities.py
+@@ -0,0 +1,140 @@
++"""Push-only Ring Alarm entities shared by three HA platforms."""
++
++from homeassistant.components.binary_sensor import BinarySensorEntity
++from homeassistant.components.sensor import SensorEntity
++from homeassistant.helpers.device_registry import DeviceInfo
++
++from .const import DOMAIN
++from .subentries import add_by_class
++
++
++def fields(data):
++    """Yield platform, key, and binary device class."""
++    kind = data.get("deviceType")
++    if kind == "security-panel":
++        yield "panel", "mode", None
++    if kind in ("hub.redsky", "hub.kili"):
++        yield "sensor", "acStatus", None
++        yield "sensor", "batteryBackup", None
++    if kind == "security-keypad":
++        yield "sensor", "batteryStatus", None
++        yield "sensor", "batteryLevel", None
++        yield "binary", "tamper", "tamper"
++    if kind == "sensor.contact":
++        yield "binary", "contact", "opening"
++    if kind == "sensor.motion":
++        yield "binary", "motion", "motion"
++    if kind in ("sensor.water", "sensor.flood-freeze"):
++        yield "binary", "water", "moisture"
++    if kind in ("alarm.smoke", "listener.smoke-co", "comp.bluejay.sensor_bluejay_wsc") or "alarm.smoke" in (data.get("components") or {}):
++        yield "binary", "smoke", "smoke"
++    if kind == "security-panel" or "siren" in data:
++        yield "binary", "siren", "sound"
++
++
++def binary_value(data, key):
++    """Preserve unknown readings, including omitted alarm flags."""
++    if key == "tamper":
++        return {"ok": False, "tamper": True}.get(data.get("tamperStatus"))
++    if key == "siren":
++        return {"on": True, "off": False}.get((data.get("siren") or {}).get("state"))
++    if key == "smoke":
++        component = (data.get("components") or {}).get("alarm.smoke") or {}
++        status = (data.get("smoke") or {}).get("alarmStatus", component.get("alarmStatus"))
++        if status is None and data.get("deviceType") == "alarm.smoke":
++            status = data.get("alarmStatus")
++        return {"active": True, "inactive": False}.get(status)
++    if key == "motion" and "motionStatus" in data:
++        return {"clear": False, "faulted": True}.get(data["motionStatus"])
++    value = data.get("faulted")
++    if key == "water":
++        fallback = value if data.get("deviceType") == "sensor.water" else None
++        value = (data.get("flood") or {}).get("faulted", fallback)
++    return value if isinstance(value, bool) else None
++
++
++class AlarmEntity:
++    _attr_should_poll = False
++    _attr_has_entity_name = True
++
++    def __init__(self, client, zid, key, device_class):
++        self.client = client
++        self.zid = zid
++        self.key = key
++        self.ring_kind = self.data.get("deviceType")
++        identifier = f"alarm:{client.location}:{zid}"
++        self._attr_unique_id = f"{identifier}:{key}"
++        self.ring_device_name = self.data.get("name") or self.data.get("deviceType") or "Ring"
++        self._attr_device_info = DeviceInfo(
++            identifiers={(DOMAIN, identifier)},
++            name=self.ring_device_name,
++            manufacturer="Ring",
++            model=self.data.get("deviceType"),
++        )
++        self._attr_name = {
++            "mode": None, "batteryLevel": "Batteriestand", "batteryStatus": "Batteriestatus",
++            "batteryBackup": "Notstrom", "acStatus": "Netzversorgung",
++            "motion": "Bewegung", "contact": "Kontakt", "water": "Wasser",
++            "smoke": "Rauch", "siren": "Sirene", "tamper": "Sabotage",
++        }.get(key, key.capitalize())
++        self._attr_device_class = device_class
++        if key == "batteryLevel":
++            self._attr_device_class = "battery"
++            self._attr_native_unit_of_measurement = "%"
++
++    @property
++    def data(self):
++        return self.client.devices.get(self.zid, {})
++
++    @property
++    def available(self):
++        return self.client.available(self.zid)
++
++    async def async_added_to_hass(self):
++        await super().async_added_to_hass()
++        self.client.listeners.add(self.async_write_ha_state)
++        self.async_on_remove(lambda: self.client.listeners.discard(self.async_write_ha_state))
++
++
++class AlarmBinary(AlarmEntity, BinarySensorEntity):
++    @property
++    def is_on(self):
++        return binary_value(self.data, self.key)
++
++
++class AlarmSensor(AlarmEntity, SensorEntity):
++    @property
++    def native_value(self):
++        value = self.data.get(self.key)
++        if self.key == "batteryLevel":
++            return value if type(value) in (float, int) else None
++        choices = {
++            "batteryStatus": ("full", "charged", "ok", "low", "none", "charging"),
++            "acStatus": ("error", "ok"),
++            "batteryBackup": ("charged", "charging", "inUse"),
++        }
++        return value if value in choices[self.key] else None
++
++
++def discover(hass, entry, add, platform, entity_type):
++    """Register once per platform, including devices added after reconnection."""
++    seen = set()
++
++    def update():
++        new = []
++        for client in entry.runtime_data.alarms:
++            for zid, data in client.devices.items():
++                if not client.available(zid):
++                    continue
++                for target, key, device_class in fields(data):
++                    identity = (client.location, zid, key)
++                    if platform == target and identity not in seen:
++                        new.append(entity_type(client, zid, key, device_class))
++                        seen.add(identity)
++        if new:
++            add_by_class(hass, entry, add, new)
++
++    for client in entry.runtime_data.alarms:
++        client.listeners.add(update)
++        entry.async_on_unload(lambda c=client: c.listeners.discard(update))
++    update()
+--- /dev/null
++++ b/custom_components/ring/binary_sensor.py
+@@ -0,0 +1,166 @@
++"""Restore Ring binary sensors from the pre-removal implementation."""
++
++from collections.abc import Mapping
++from dataclasses import dataclass
++from datetime import datetime
++from typing import Any, Generic, override
++
++from ring_doorbell import RingCapability, RingEvent
++from ring_doorbell.const import KIND_DING, KIND_MOTION
++
++from homeassistant.components.binary_sensor import (
++    BinarySensorDeviceClass,
++    BinarySensorEntity,
++    BinarySensorEntityDescription,
++)
++from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
++from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
++from homeassistant.helpers.event import async_call_at
++
++from .subentries import add_by_class
++from .alarm_entities import AlarmBinary, discover
++from .const import reset_seconds
++from .coordinator import RingConfigEntry, RingListenCoordinator
++from .entity import RingBaseEntity, RingDeviceT
++
++# Coordinator is used to centralize the data updates
++PARALLEL_UPDATES = 0
++
++
++@dataclass(frozen=True, kw_only=True)
++class RingBinarySensorEntityDescription(
++    BinarySensorEntityDescription,
++    Generic[RingDeviceT],  # noqa: UP046
++):
++    """Describes Ring binary sensor entity."""
++
++    capability: RingCapability
++
++
++BINARY_SENSOR_TYPES: tuple[RingBinarySensorEntityDescription, ...] = (
++    RingBinarySensorEntityDescription(
++        key=KIND_DING,
++        translation_key=KIND_DING,
++        device_class=BinarySensorDeviceClass.OCCUPANCY,
++        capability=RingCapability.DING,
++    ),
++    RingBinarySensorEntityDescription(
++        key=KIND_MOTION,
++        device_class=BinarySensorDeviceClass.MOTION,
++        capability=RingCapability.MOTION_DETECTION,
++    ),
++)
++
++
++async def async_setup_entry(
++    hass: HomeAssistant,
++    entry: RingConfigEntry,
++    async_add_entities: AddConfigEntryEntitiesCallback,
++) -> None:
++    """Set up the Ring binary sensors from a config entry."""
++    discover(hass, entry, async_add_entities, "binary", AlarmBinary)
++    ring_data = entry.runtime_data
++    listen_coordinator = ring_data.listen_coordinator
++
++    add_by_class(hass, entry, async_add_entities, [
++        RingBinarySensor(
++            device,
++            listen_coordinator,
++            description,
++        )
++        for description in BINARY_SENSOR_TYPES
++        for device in ring_data.devices.all_devices
++        if device.has_capability(description.capability)
++    ])
++
++
++class RingBinarySensor(
++    RingBaseEntity[RingListenCoordinator, RingDeviceT], BinarySensorEntity
++):
++    """A binary sensor implementation for Ring device."""
++
++    entity_description: RingBinarySensorEntityDescription[RingDeviceT]
++
++    def __init__(
++        self,
++        device: RingDeviceT,
++        coordinator: RingListenCoordinator,
++        description: RingBinarySensorEntityDescription[RingDeviceT],
++    ) -> None:
++        """Initialize a binary sensor for Ring device."""
++        super().__init__(
++            device,
++            coordinator,
++        )
++        self.entity_description = description
++        self._attr_unique_id = f"{device.id}-{description.key}"
++        self._attr_is_on = False
++        self._active_alert: RingEvent | None = None
++        self._cancel_callback: CALLBACK_TYPE | None = None
++        self._last_alert_key: tuple[Any, Any] | None = None
++
++    @callback
++    def _async_handle_event(self, alert: RingEvent) -> None:
++        """Handle the event."""
++        self._attr_is_on = True
++        self._active_alert = alert
++        loop = self.hass.loop
++        when = loop.time() + reset_seconds(
++            self.coordinator.config_entry.options, self._device.id
++        )
++        if self._cancel_callback:
++            self._cancel_callback()
++        self._cancel_callback = async_call_at(self.hass, self._async_cancel_event, when)
++
++    @callback
++    def _async_cancel_event(self, _now: Any) -> None:
++        """Clear the event."""
++        self._cancel_callback = None
++        self._attr_is_on = False
++        self._active_alert = None
++        self.async_write_ha_state()
++
++    def _get_coordinator_alert(self) -> RingEvent | None:
++        return self.coordinator.alerts.get(
++            (self._device.device_api_id, self.entity_description.key)
++        )
++
++    @callback
++    @override
++    def _handle_coordinator_update(self) -> None:
++        if alert := self._get_coordinator_alert():
++            # Only a NEW alert (re)starts the reset timer; the same alert
++            # reported again by a coordinator update must not extend it.
++            alert_key = (getattr(alert, "id", None), getattr(alert, "now", None))
++            if alert_key != self._last_alert_key:
++                self._last_alert_key = alert_key
++                self._async_handle_event(alert)
++        super()._handle_coordinator_update()
++
++    @property
++    @override
++    def available(self) -> bool:
++        """Return if entity is available."""
++        return self.coordinator.event_listener.started
++
++    @override
++    async def async_update(self) -> None:
++        """All updates are passive."""
++
++    @property
++    @override
++    def extra_state_attributes(self) -> Mapping[str, Any] | None:
++        """Return the state attributes."""
++        attrs = super().extra_state_attributes
++
++        if self._active_alert is None:
++            return attrs
++
++        assert isinstance(attrs, dict)
++        attrs["state"] = self._active_alert.state
++        now = self._active_alert.now
++        expires_in = self._active_alert.expires_in
++        assert now and expires_in
++        attrs["expires_at"] = datetime.fromtimestamp(now + expires_in).isoformat()
++
++        return attrs
+--- a/custom_components/ring/button.py
++++ b/custom_components/ring/button.py
+@@ -8,6 +8,7 @@
+ from homeassistant.core import HomeAssistant
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ 
++from .subentries import add_by_class
+ from .coordinator import RingConfigEntry, RingDataCoordinator
+ from .entity import RingEntity, exception_wrap
+ 
+@@ -29,11 +30,11 @@
+     ring_data = entry.runtime_data
+     devices_coordinator = ring_data.devices_coordinator
+ 
+-    async_add_entities(
++    add_by_class(hass, entry, async_add_entities, [
+         RingDoorButton(device, devices_coordinator, BUTTON_DESCRIPTION)
+         for device in ring_data.devices.other
+         if device.has_capability("open")
+-    )
++    ])
+ 
+ 
+ class RingDoorButton(RingEntity[RingOther], ButtonEntity):
+--- a/custom_components/ring/camera.py
++++ b/custom_components/ring/camera.py
+@@ -29,6 +29,7 @@
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ from homeassistant.util import dt as dt_util
+ 
++from .subentries import add_by_class
+ from .const import DOMAIN
+ from .coordinator import RingConfigEntry, RingDataCoordinator
+ from .entity import RingDeviceT, RingEntity, exception_wrap
+@@ -88,7 +89,7 @@
+         if description.exists_fn(camera)
+     ]
+ 
+-    async_add_entities(cams)
++    add_by_class(hass, entry, async_add_entities, cams)
+ 
+ 
+ class RingCam(RingEntity[RingDoorBell], Camera):
+--- a/custom_components/ring/config_flow.py
++++ b/custom_components/ring/config_flow.py
+@@ -11,18 +11,39 @@
+ from homeassistant.config_entries import (
+     SOURCE_REAUTH,
+     SOURCE_RECONFIGURE,
++    ConfigEntry,
+     ConfigFlow,
++    ConfigSubentryFlow,
++    OptionsFlow,
+     ConfigFlowResult,
+ )
+ from homeassistant.const import CONF_DEVICE_ID, CONF_PASSWORD, CONF_TOKEN, CONF_USERNAME
+-from homeassistant.core import HomeAssistant
++from homeassistant.core import HomeAssistant, callback
+ from homeassistant.exceptions import HomeAssistantError
+ from homeassistant.helpers import device_registry as dr
+ from homeassistant.helpers.aiohttp_client import async_get_clientsession
+ from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
++from homeassistant.helpers.selector import (
++    NumberSelector,
++    NumberSelectorConfig,
++    NumberSelectorMode,
++    SelectSelector,
++    SelectSelectorConfig,
++    SelectSelectorMode,
++    TextSelector,
++)
+ 
+ from . import get_auth_user_agent
+-from .const import CONF_2FA, CONF_CONFIG_ENTRY_MINOR_VERSION, DOMAIN
++from .const import (
++    CONF_2FA,
++    CONF_BINARY_SENSOR_RESET,
++    CONF_CONFIG_ENTRY_MINOR_VERSION,
++    CONF_DOMAINS,
++    PLATFORMS,
++    DEFAULT_BINARY_SENSOR_RESET,
++    DOMAIN,
++)
++from .subentries import prefix_fields, updated_options
+ 
+ _LOGGER = logging.getLogger(__name__)
+ 
+@@ -72,8 +93,22 @@
+ class RingConfigFlow(ConfigFlow, domain=DOMAIN):
+     """Handle a config flow for Ring."""
+ 
++    @classmethod
++    @callback
++    def async_get_supported_subentry_types(
++        cls, config_entry: ConfigEntry
++    ) -> dict[str, type[ConfigSubentryFlow]]:
++        """HA lists automatic subentries independently of user creation flows."""
++        return {}
++
+     VERSION = 1
+     MINOR_VERSION = CONF_CONFIG_ENTRY_MINOR_VERSION
++
++    @staticmethod
++    @callback
++    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
++        """Return the Ring options flow."""
++        return RingOptionsFlow()
+ 
+     user_pass: dict[str, Any] = {}
+     hardware_id: str | None = None
+@@ -257,3 +292,55 @@
+ 
+ class InvalidAuth(HomeAssistantError):
+     """Error to indicate there is invalid auth."""
++
++
++class RingOptionsFlow(OptionsFlow):
++    """Choose enabled platforms and the binary sensor reset time."""
++
++    async def async_step_init(
++        self, user_input: dict[str, Any] | None = None
++    ) -> ConfigFlowResult:
++        """Manage Ring options."""
++        if user_input is not None:
++            return self.async_create_entry(
++                title="", data=updated_options(self.config_entry, user_input)
++            )
++
++        return self.async_show_form(
++            step_id="init",
++            data_schema=probatio.Schema(
++                {
++                    probatio.Required(
++                        CONF_DOMAINS,
++                        default=list(self.config_entry.options.get(CONF_DOMAINS, PLATFORMS)),
++                    ): SelectSelector(
++                        SelectSelectorConfig(
++                            options=[p.value for p in PLATFORMS],
++                            multiple=True,
++                            mode=SelectSelectorMode.LIST,
++                        )
++                    ),
++                    probatio.Required(
++                        CONF_BINARY_SENSOR_RESET,
++                        default=self.config_entry.options.get(
++                            CONF_BINARY_SENSOR_RESET, DEFAULT_BINARY_SENSOR_RESET
++                        ),
++                    ): NumberSelector(
++                        NumberSelectorConfig(
++                            min=30,
++                            max=180,
++                            step=5,
++                            unit_of_measurement="s",
++                            mode=NumberSelectorMode.SLIDER,
++                        )
++                    ),
++                    **{
++                        probatio.Optional(
++                            field,
++                            description={"suggested_value": self.config_entry.options.get(field, "")},
++                        ): TextSelector()
++                        for field in prefix_fields(self.config_entry)
++                    },
++                }
++            ),
++        )
+--- a/custom_components/ring/const.py
++++ b/custom_components/ring/const.py
+@@ -13,7 +13,11 @@
+ DOMAIN = "ring"
+ DEFAULT_ENTITY_NAMESPACE = "ring"
+ 
++CONF_DOMAINS = "domains"
++
+ PLATFORMS = [
++    Platform.ALARM_CONTROL_PANEL,
++    Platform.BINARY_SENSOR,
+     Platform.BUTTON,
+     Platform.CAMERA,
+     Platform.EVENT,
+@@ -31,3 +35,12 @@
+ CONF_LISTEN_CREDENTIALS = "listen_token"
+ 
+ CONF_CONFIG_ENTRY_MINOR_VERSION: Final = 3
++
++CONF_BINARY_SENSOR_RESET = "binary_sensor_reset_seconds"
++DEFAULT_BINARY_SENSOR_RESET = 180
++
++
++def reset_seconds(options, device_id: int) -> int:
++    """Resolve the current motion/ding delay for both sensor and number."""
++    default = options.get(CONF_BINARY_SENSOR_RESET, DEFAULT_BINARY_SENSOR_RESET)
++    return int(options.get("device_reset_seconds", {}).get(str(device_id), default))
+--- a/custom_components/ring/coordinator.py
++++ b/custom_components/ring/coordinator.py
+@@ -25,6 +25,7 @@
+     UpdateFailed,
+ )
+ 
++from .alarm_client import AlarmClient
+ from .const import DOMAIN, SCAN_INTERVAL
+ 
+ _LOGGER = logging.getLogger(__name__)
+@@ -35,6 +36,9 @@
+     """Class to support type hinting of ring data collection."""
+ 
+     api: Ring
++    alarms: list[AlarmClient]
++    platforms: list[str]
++    options: dict[str, Any]
+     devices: RingDevices
+     devices_coordinator: RingDataCoordinator
+     listen_coordinator: RingListenCoordinator
+--- a/custom_components/ring/entity.py
++++ b/custom_components/ring/entity.py
+@@ -93,13 +93,15 @@
+         """Initialize a sensor for Ring device."""
+         super().__init__(coordinator, context=device.id)
+         self._device = device
++        self.ring_kind = device.family
+         self._attr_extra_state_attributes = {}
++        self.ring_device_name = device.name
+         self._attr_device_info = DeviceInfo(
+             identifiers={(DOMAIN, device.device_id)},  # device_id is the mac
+             connections={(CONNECTION_NETWORK_MAC, device.device_id)},
+             manufacturer="Ring",
+             model=device.model,
+-            name=device.name,
++            name=self.ring_device_name,
+         )
+ 
+ 
+--- a/custom_components/ring/event.py
++++ b/custom_components/ring/event.py
+@@ -15,6 +15,7 @@
+ from homeassistant.core import HomeAssistant, callback
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ 
++from .subentries import add_by_class
+ from .coordinator import RingConfigEntry, RingListenCoordinator
+ from .entity import RingBaseEntity, RingDeviceT
+ 
+@@ -63,12 +64,12 @@
+     ring_data = entry.runtime_data
+     listen_coordinator = ring_data.listen_coordinator
+ 
+-    async_add_entities(
++    add_by_class(hass, entry, async_add_entities, [
+         RingEvent(device, listen_coordinator, description)
+         for description in EVENT_DESCRIPTIONS
+         for device in ring_data.devices.all_devices
+         if device.has_capability(description.capability)
+-    )
++    ])
+ 
+ 
+ class RingEvent(RingBaseEntity[RingListenCoordinator, RingDeviceT], EventEntity):
+@@ -86,6 +87,7 @@
+         super().__init__(device, coordinator)
+         self.entity_description = description
+         self._attr_unique_id = f"{device.id}-{description.key}"
++        self._last_alert_key: tuple[object, object] | None = None
+ 
+     @callback
+     def _async_handle_event(self, event: str) -> None:
+@@ -101,10 +103,14 @@
+     @override
+     def _handle_coordinator_update(self) -> None:
+         if (alert := self._get_coordinator_alert()) and not alert.is_update:
+-            if alert.kind == KIND_DING:
+-                self._async_handle_event(DoorbellEventType.RING)
+-            else:
+-                self._async_handle_event(alert.kind)
++            # Fork change: fire each alert only once (same id/now = same alert).
++            alert_key = (getattr(alert, "id", None), getattr(alert, "now", None))
++            if alert_key != self._last_alert_key:
++                self._last_alert_key = alert_key
++                if alert.kind == KIND_DING:
++                    self._async_handle_event(DoorbellEventType.RING)
++                else:
++                    self._async_handle_event(alert.kind)
+         super()._handle_coordinator_update()
+ 
+     @property
+--- /dev/null
++++ b/custom_components/ring/groups.py
+@@ -0,0 +1,40 @@
++"""Remove only the virtual class parents created by earlier Ring setups."""
++
++from homeassistant.helpers import device_registry as dr, entity_registry as er
++
++from .const import DOMAIN
++
++LEGACY_NAMES = (
++    "Chimes", "Kameras", "Gegensprechanlagen", "Kontaktsensoren",
++    "Bewegungsmelder", "Wassermelder", "Rauchmelder", "Keypads",
++    "Alarmzentralen", "Basisstationen", "Weitere Geräte",
++)
++
++
++def remove_legacy_groups(hass, entry_id: str) -> None:
++    """Detach via links before removal. Never cascade into HA child devices."""
++    registry = dr.async_get(hass)
++    identifiers = {(DOMAIN, f"group:{entry_id}:{name}") for name in LEGACY_NAMES}
++    for group in dr.async_entries_for_config_entry(registry, entry_id):
++        if (
++            len(group.identifiers) != 1
++            or not group.identifiers <= identifiers
++            or group.connections
++            or group.composite_device_id
++            or group.via_device_id
++            or group.manufacturer != "Ring"
++            or group.model != "Gerätegruppe"
++            or dr.async_entries_for_parent_device(registry, group.id)
++            or er.async_entries_for_device(
++                er.async_get(hass), group.id, include_disabled_entities=True
++            )
++        ):
++            continue
++
++        linked = [device for device in registry.devices if device.via_device_id == group.id]
++        if any(device.config_entry_id != entry_id for device in linked):
++            continue
++        for device in linked:
++            registry.async_update_device(device.id, via_device_id=None)
++        if not any(device.via_device_id == group.id for device in registry.devices):
++            registry.async_remove_device(group.id)
+--- a/custom_components/ring/light.py
++++ b/custom_components/ring/light.py
+@@ -12,6 +12,7 @@
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ from homeassistant.util import dt as dt_util
+ 
++from .subentries import add_by_class
+ from .coordinator import RingConfigEntry, RingDataCoordinator
+ from .entity import RingEntity, exception_wrap
+ 
+@@ -45,11 +46,11 @@
+     ring_data = entry.runtime_data
+     devices_coordinator = ring_data.devices_coordinator
+ 
+-    async_add_entities(
++    add_by_class(hass, entry, async_add_entities, [
+         RingLight(device, devices_coordinator)
+         for device in ring_data.devices.stickup_cams
+         if device.has_capability("light")
+-    )
++    ])
+ 
+ 
+ class RingLight(RingEntity[RingStickUpCam], LightEntity):
+--- a/custom_components/ring/manifest.json
++++ b/custom_components/ring/manifest.json
+@@ -36,5 +36,6 @@
+   "iot_class": "cloud_polling",
+   "loggers": ["ring_doorbell"],
+   "quality_scale": "bronze",
+-  "requirements": ["ring-doorbell==0.9.14"]
++  "requirements": ["ring-doorbell==0.10.0"],
++  "version": "2026.12.2.7"
+ }
+--- a/custom_components/ring/number.py
++++ b/custom_components/ring/number.py
+@@ -4,7 +4,13 @@
+ from dataclasses import dataclass
+ from typing import Any, Generic, cast, override
+ 
+-from ring_doorbell import RingChime, RingDoorBell, RingGeneric, RingOther
++from ring_doorbell import (
++    RingCapability,
++    RingChime,
++    RingDoorBell,
++    RingGeneric,
++    RingOther,
++)
+ import ring_doorbell.const
+ 
+ from homeassistant.components.number import (
+@@ -12,10 +18,13 @@
+     NumberEntityDescription,
+     NumberMode,
+ )
++from homeassistant.const import EntityCategory
+ from homeassistant.core import HomeAssistant, callback
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ from homeassistant.helpers.typing import StateType
+ 
++from .subentries import add_by_class
++from .const import reset_seconds
+ from .coordinator import RingConfigEntry, RingDataCoordinator
+ from .entity import RingDeviceT, RingEntity, refresh_after
+ 
+@@ -33,12 +42,18 @@
+     ring_data = entry.runtime_data
+     devices_coordinator = ring_data.devices_coordinator
+ 
+-    async_add_entities(
++    add_by_class(hass, entry, async_add_entities, [
+         RingNumber(device, devices_coordinator, description)
+         for description in NUMBER_TYPES
+         for device in ring_data.devices.all_devices
+         if description.exists_fn(device)
+-    )
++    ])
++    add_by_class(hass, entry, async_add_entities, [
++        RingResetNumber(device, devices_coordinator, entry)
++        for device in ring_data.devices.all_devices
++        if device.has_capability(RingCapability.MOTION_DETECTION)
++        or device.has_capability(RingCapability.DING)
++    ])
+ 
+ 
+ @dataclass(frozen=True, kw_only=True)
+@@ -153,3 +168,44 @@
+ 
+         self._attr_native_value = value
+         self.async_write_ha_state()
++
++
++class RingResetNumber(RingEntity[RingGeneric], NumberEntity):
++    """Configure the local motion/ding reset delay for one device."""
++
++    _attr_translation_key = "binary_sensor_reset_seconds"
++    _attr_entity_category = EntityCategory.CONFIG
++    _attr_mode = NumberMode.SLIDER
++    _attr_native_min_value = 30
++    _attr_native_max_value = 180
++    _attr_native_step = 5
++    _attr_native_unit_of_measurement = "s"
++
++    def __init__(
++        self,
++        device: RingGeneric,
++        coordinator: RingDataCoordinator,
++        entry: RingConfigEntry,
++    ) -> None:
++        """Initialize the reset time number."""
++        super().__init__(device, coordinator)
++        self._entry = entry
++        self._attr_unique_id = f"{device.id}-binary_sensor_reset_seconds"
++
++    @property
++    def native_value(self) -> int:
++        """Show the same effective delay as the next alert."""
++        return reset_seconds(self._entry.options, self._device.id)
++
++    @override
++    async def async_set_native_value(self, value: float) -> None:
++        """Store the reset time for this device in the entry options."""
++        if not 30 <= value <= 180 or value % 5:
++            raise ValueError("Reset delay must be 30-180 seconds in steps of 5")
++        values = dict(self._entry.options.get("device_reset_seconds", {}))
++        values[str(self._device.id)] = int(value)
++        self.hass.config_entries.async_update_entry(
++            self._entry,
++            options={**self._entry.options, "device_reset_seconds": values},
++        )
++        self.async_write_ha_state()
+--- a/custom_components/ring/sensor.py
++++ b/custom_components/ring/sensor.py
+@@ -21,6 +21,8 @@
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ from homeassistant.helpers.typing import StateType
+ 
++from .subentries import add_by_class
++from .alarm_entities import AlarmSensor, discover
+ from .coordinator import RingConfigEntry, RingDataCoordinator
+ from .entity import RingDeviceT, RingEntity
+ 
+@@ -34,6 +36,7 @@
+     async_add_entities: AddConfigEntryEntitiesCallback,
+ ) -> None:
+     """Set up a sensor for a Ring device."""
++    discover(hass, entry, async_add_entities, "sensor", AlarmSensor)
+     ring_data = entry.runtime_data
+     devices_coordinator = ring_data.devices_coordinator
+ 
+@@ -44,7 +47,7 @@
+         if description.exists_fn(device)
+     ]
+ 
+-    async_add_entities(entities)
++    add_by_class(hass, entry, async_add_entities, entities)
+ 
+ 
+ class RingSensor(RingEntity[RingDeviceT], SensorEntity):
+--- a/custom_components/ring/siren.py
++++ b/custom_components/ring/siren.py
+@@ -23,6 +23,7 @@
+ from homeassistant.core import HomeAssistant, callback
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ 
++from .subentries import add_by_class
+ from .coordinator import RingConfigEntry, RingDataCoordinator
+ from .entity import RingDeviceT, RingEntity, refresh_after
+ 
+@@ -84,12 +85,12 @@
+     ring_data = entry.runtime_data
+     devices_coordinator = ring_data.devices_coordinator
+ 
+-    async_add_entities(
++    add_by_class(hass, entry, async_add_entities, [
+         RingSiren(device, devices_coordinator, description)
+         for device in ring_data.devices.all_devices
+         for description in SIRENS
+         if description.exists_fn(device)
+-    )
++    ])
+ 
+ 
+ class RingSiren(RingEntity[RingDeviceT], SirenEntity):
+--- a/custom_components/ring/strings.json
++++ b/custom_components/ring/strings.json
+@@ -1,4 +1,9 @@
+ {
++  "config_subentries": {
++    "device_class": {
++      "entry_type": "Device class"
++    }
++  },
+   "config": {
+     "abort": {
+       "already_configured": "[%key:common::config_flow::abort::already_configured_account%]"
+@@ -50,7 +55,34 @@
+       }
+     }
+   },
++  "options": {
++    "step": {
++      "init": {
++        "title": "Ring options",
++        "data": {
++          "domains": "Enabled entity domains",
++          "binary_sensor_reset_seconds": "Binary sensor reset time (seconds)",
++          "prefix_camera": "Cameras – prefix",
++          "prefix_chime": "Chimes – prefix",
++          "prefix_intercom": "Intercoms – prefix",
++          "prefix_contact": "Contact sensors – prefix",
++          "prefix_motion": "Motion detectors – prefix",
++          "prefix_water": "Water sensors – prefix",
++          "prefix_smoke": "Smoke detectors – prefix",
++          "prefix_keypad": "Keypads – prefix",
++          "prefix_alarm": "Base station / alarm – prefix",
++          "prefix_other": "Other devices – prefix"
++        },
++        "description": "Applies to motion and ding. Each new event restarts the timer. Include separators in each prefix (e.g. contact_). Leave blank to remove it. Existing entity IDs stay unchanged."
++      }
++    }
++  },
+   "entity": {
++    "binary_sensor": {
++      "ding": {
++        "name": "Ding"
++      }
++    },
+     "button": {
+       "open_door": {
+         "name": "Open door"
+@@ -96,6 +128,9 @@
+       },
+       "volume": {
+         "name": "Volume"
++      },
++      "binary_sensor_reset_seconds": {
++        "name": "Motion and ding reset time"
+       }
+     },
+     "sensor": {
+--- /dev/null
++++ b/custom_components/ring/subentries.py
+@@ -0,0 +1,131 @@
++"""Automatic device-class subentries for Ring."""
++
++from collections import defaultdict
++from types import MappingProxyType
++
++from homeassistant.config_entries import ConfigSubentry
++from homeassistant.helpers import device_registry as dr, entity_registry as er
++
++from .const import DOMAIN
++
++CLASSES = {
++    "camera": ("Kameras", ("doorbots", "authorized_doorbots", "stickup_cams")),
++    "chime": ("Chimes", ("chimes",)),
++    "intercom": ("Gegensprechanlagen", ("other",)),
++    "contact": ("Kontaktsensoren", ("sensor.contact",)),
++    "motion": ("Bewegungsmelder", ("sensor.motion",)),
++    "water": ("Wassermelder", ("sensor.water", "sensor.flood-freeze")),
++    "smoke": ("Rauchmelder", ("alarm.smoke", "listener.smoke-co",
++                              "comp.bluejay.sensor_bluejay_wsc")),
++    "keypad": ("Keypads", ("security-keypad",)),
++    "alarm": ("Basisstation / Alarm", ("security-panel", "hub.redsky", "hub.kili")),
++    "other": ("Weitere Geräte", ()),
++}
++BY_KIND = {kind: key for key, (_, kinds) in CLASSES.items() for kind in kinds}
++
++
++def prefix_fields(entry):
++    """Offer only existing classes, independent of user-edited titles."""
++    ids = {sub.unique_id for sub in entry.subentries.values()}
++    return [f"prefix_{key}" for key in CLASSES if f"ring_class:{key}" in ids]
++
++
++def updated_options(entry, submitted):
++    """HA can omit an optional text field when it is cleared."""
++    options = dict(entry.options)
++    options.update(submitted)
++    for field in prefix_fields(entry):
++        if not submitted.get(field):
++            options.pop(field, None)
++    return options
++
++
++def class_id(hass, entry, kind):
++    """Reuse the HA id even after the user renames a class."""
++    key = BY_KIND.get(kind, "other")
++    unique_id = f"ring_class:{key}"
++    for sub in entry.subentries.values():
++        if sub.unique_id == unique_id:
++            return sub.subentry_id
++    sub = ConfigSubentry(
++        data=MappingProxyType({}), subentry_type="device_class",
++        title=CLASSES[key][0], unique_id=unique_id,
++    )
++    hass.config_entries.async_add_subentry(entry, sub)
++    return sub.subentry_id
++
++
++def migrate_devices(hass, entry):
++    """Move even disabled entities before HA processes the device move."""
++    registry = dr.async_get(hass)
++    targets = {
++        device.device_id: class_id(hass, entry, device.family)
++        for device in entry.runtime_data.devices.all_devices
++    }
++    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
++        matches = set()
++        for domain, identifier in device.identifiers:
++            if domain != DOMAIN:
++                continue
++            if identifier in targets:
++                matches.add(targets[identifier])
++            elif identifier.startswith("alarm:") and device.model in BY_KIND:
++                matches.add(class_id(hass, entry, device.model))
++        for connection, address in device.connections:
++            if connection == dr.CONNECTION_NETWORK_MAC and address in targets:
++                matches.add(targets[address])
++        if len(matches) != 1:
++            continue
++        _move(hass, entry, device, matches.pop())
++
++
++def _move(hass, entry, device, target):
++    """The device event removes any entities still assigned to the old subentry."""
++    registry = dr.async_get(hass)
++    # Core forbids moving a parent independently of its ChildDeviceEntry records.
++    if dr.async_entries_for_parent_device(registry, device.id):
++        return
++    entities = er.async_get(hass)
++    for entity in er.async_entries_for_device(
++        entities, device.id, include_disabled_entities=True
++    ):
++        if entity.config_entry_id == entry.entry_id and entity.config_subentry_id != target:
++            entities.async_update_entity(entity.entity_id, config_subentry_id=target)
++    if device.config_subentry_id != target:
++        registry.async_update_device(device.id, new_config_subentry_id=target)
++
++
++def add_by_class(hass, entry, add, entities):
++    """Submit one batch per physical device class, including camera events."""
++    registry = dr.async_get(hass)
++    devices = dr.async_entries_for_config_entry(registry, entry.entry_id)
++    by_identifier = {key: device for device in devices for key in device.identifiers}
++    by_connection = {key: device for device in devices for key in device.connections}
++    moved = set()
++    batches = defaultdict(list)
++    for entity in entities:
++        info = entity._attr_device_info
++        key = BY_KIND.get(entity.ring_kind, "other")
++        # Always start with the Ring name, never a registry or user override.
++        info["name"] = entry.options.get(f"prefix_{key}", "") + entity.ring_device_name
++        device = next(
++            (by_identifier[key] for key in info["identifiers"] if key in by_identifier),
++            None,
++        )
++        if device is None:
++            device = next(
++                (by_connection[key] for key in info.get("connections", ()) if key in by_connection),
++                None,
++            )
++        if device and dr.async_entries_for_parent_device(registry, device.id):
++            # Registration under a new ID would also attempt an implicit move.
++            target = device.config_subentry_id
++        else:
++            target = class_id(hass, entry, entity.ring_kind)
++            if device and device.id not in moved and device.config_subentry_id != target:
++                # A late alarm snapshot may supply a missing or corrected model.
++                _move(hass, entry, device, target)
++                moved.add(device.id)
++        batches[target].append(entity)
++    for subentry_id, batch in batches.items():
++        add(batch, config_subentry_id=subentry_id)
+--- a/custom_components/ring/switch.py
++++ b/custom_components/ring/switch.py
+@@ -14,6 +14,7 @@
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ from homeassistant.util import dt as dt_util
+ 
++from .subentries import add_by_class
+ from .const import DOMAIN
+ from .coordinator import RingConfigEntry, RingDataCoordinator
+ from .entity import RingDeviceT, RingEntity, refresh_after
+@@ -106,12 +107,12 @@
+     ring_data = entry.runtime_data
+     devices_coordinator = ring_data.devices_coordinator
+ 
+-    async_add_entities(
++    add_by_class(hass, entry, async_add_entities, [
+         RingSwitch(device, devices_coordinator, description)
+         for description in SWITCHES
+         for device in ring_data.devices.all_devices
+         if description.exists_fn(device)
+-    )
++    ])
+ 
+ 
+ class RingSwitch(RingEntity[RingDeviceT], SwitchEntity):
+--- /dev/null
++++ b/custom_components/ring/translations/de.json
+@@ -0,0 +1,36 @@
++{
++  "config_subentries": {
++    "device_class": {
++      "entry_type": "Geräteklasse"
++    }
++  },
++  "entity": {
++    "number": {
++      "binary_sensor_reset_seconds": {
++        "name": "Rücksetzzeit für Bewegung und Klingeln"
++      }
++    }
++  },
++  "options": {
++    "step": {
++      "init": {
++        "title": "Ring-Optionen",
++        "data": {
++          "domains": "Aktive Entitätsdomains",
++          "binary_sensor_reset_seconds": "Rücksetzzeit der Binärsensoren (Sekunden)",
++          "prefix_camera": "Kameras – Präfix",
++          "prefix_chime": "Chimes – Präfix",
++          "prefix_intercom": "Gegensprechanlagen – Präfix",
++          "prefix_contact": "Kontaktsensoren – Präfix",
++          "prefix_motion": "Bewegungsmelder – Präfix",
++          "prefix_water": "Wassermelder – Präfix",
++          "prefix_smoke": "Rauchmelder – Präfix",
++          "prefix_keypad": "Keypads – Präfix",
++          "prefix_alarm": "Basisstation / Alarm – Präfix",
++          "prefix_other": "Weitere Geräte – Präfix"
++        },
++        "description": "Gilt für Bewegung und Ding. Jedes neue Ereignis startet den Timer neu. Präfix inklusive Trennzeichen eingeben (z. B. kontakt_). Leer lassen zum Entfernen. Bestehende Entitäts-IDs bleiben unverändert."
++      }
++    }
++  }
++}

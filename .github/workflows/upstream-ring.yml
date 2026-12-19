@@ -1,0 +1,55 @@
+name: Check upstream Ring
+
+on:
+  schedule:
+    - cron: '23 7 * * 1'
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: 'Core tag, branch, SHA, or latest stable release'
+        required: true
+        default: latest
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check-ring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14.2'
+      - name: Check checked-in component
+        run: python -B scripts/check.py
+      - name: Reproduce pinned component
+        run: python -B scripts/update.py --output "$RUNNER_TEMP/pinned"
+      - name: Fetch and check upstream candidate
+        env:
+          CORE_REF: ${{ inputs.core_ref || 'latest' }}
+        run: python -B scripts/update.py --ref "$CORE_REF" --output "$RUNNER_TEMP/upstream"
+      - name: Preserve reports and candidate without Git metadata
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ring-upstream-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/pinned/report.json
+            ${{ runner.temp }}/pinned/patch-check.txt
+            ${{ runner.temp }}/pinned/checks.txt
+            ${{ runner.temp }}/pinned/candidate.diff
+            ${{ runner.temp }}/upstream/report.json
+            ${{ runner.temp }}/upstream/patch-check.txt
+            ${{ runner.temp }}/upstream/checks.txt
+            ${{ runner.temp }}/upstream/candidate.diff
+            ${{ runner.temp }}/upstream/candidate/custom_components/ring/
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 30
